@@ -1,0 +1,287 @@
+// ---------------------------------------------------------------------------------------------
+// The Linux build platform: a game as a folder that runs on Linux.
+//
+//   <Output>/<Name>/
+//     <Name>             the launcher: ./<Name> plays it
+//     CatGame.yaml       what the player reads to find everything below
+//     README.txt         how to run it, and the system packages it needs
+//     bin/<Name>         the player, with every shader the game uses compiled into it (SPIR-V)
+//     bin/Physics/       the physics engines
+//     lib/               the engine and the script core
+//     Resources/         the engine's fonts, icons... (not its shader sources: they're in bin/<Name>)
+//     ScriptCore/        the script core's headers (only their type names are read)
+//     Game/              the project: its .catproj and assets (no script sources, caches or
+//                        editor state; packages' native sources, .cc / .c, stay)
+//     Game/Scripts.so    the scripts, built
+//
+// For the computer it's built on (Linux, the same architecture) it takes the editor's own player,
+// engine and scripts. For another (from Windows, or for aarch64 on x86_64) it takes the engine's
+// Linux binaries from a runtime folder: Runtime/linux-<arch>/ beside this library, or
+// $CATBUILD_LINUX_RUNTIME (see the README).
+// ---------------------------------------------------------------------------------------------
+
+#include "CatBuildLinux/Files.h"
+#include "CatBuildLinux/ShaderCompiler.h"
+
+#include <CatEngine/Build/BuildPlatformAPI.h>
+#include <CatEngine/Build/ShaderPack.h>
+
+#include <algorithm>
+#include <cstdlib>
+
+namespace CatBuildLinux {
+
+namespace {
+
+const std::vector<std::string> kArchitectures = {"x86_64", "aarch64"};
+
+// The engine's Linux binaries a game is made from.
+struct Binaries {
+  fs::path Runtime, EngineLibrary, ScriptCoreLibrary, PhysicsDirectory;
+};
+
+bool IsNative(const CatBuild::Request &request, const std::string &arch) {
+  return request.HostOS == "Linux" && request.HostArchitecture == arch;
+}
+
+// The editor's own (a native build), or a runtime folder's. Empty Runtime, and `error`, if
+// there are none.
+Binaries FindBinaries(const CatBuild::Request &request, const std::string &arch, std::string &error) {
+  std::error_code ec;
+  if (IsNative(request, arch)) {
+    Binaries b{request.Runtime, request.EngineLibrary, request.ScriptCoreLibrary, request.PhysicsDirectory};
+    if (b.Runtime.empty() || !fs::exists(b.Runtime, ec))
+      error = "the player isn't built (cmake --build build --target CatRuntime)";
+    else if (b.EngineLibrary.empty() || !fs::exists(b.EngineLibrary, ec))
+      error = "couldn't find the engine's library";
+    else if (!fs::exists(b.ScriptCoreLibrary, ec))
+      error = "the script core isn't built (" + b.ScriptCoreLibrary.string() + ")";
+    if (!error.empty())
+      b.Runtime.clear();
+    return b;
+  }
+  std::vector<fs::path> places;
+  if (const char *env = std::getenv("CATBUILD_LINUX_RUNTIME"); env && *env)
+    places.push_back(fs::path(env) / ("linux-" + arch));
+  if (const fs::path self = OwnLibrary(); !self.empty())
+    places.push_back(self.parent_path() / "Runtime" / ("linux-" + arch));
+  for (const fs::path &dir : places) {
+    Binaries b{dir / "bin/CatRuntime", dir / "lib/libCatEngine.so", dir / "lib/libCatScriptCore.so", dir / "bin/Physics"};
+    if (fs::exists(b.Runtime, ec) && fs::exists(b.EngineLibrary, ec) && fs::exists(b.ScriptCoreLibrary, ec))
+      return b;
+  }
+  error = "no Linux " + arch + " runtime to build with: this computer is " + request.HostOS + " " +
+          request.HostArchitecture + ". Put the engine's Linux " + arch + " binaries (bin/CatRuntime, lib/libCatEngine.so, " +
+          "lib/libCatScriptCore.so, bin/Physics) in " +
+          (places.empty() ? std::string("Runtime/linux-" + arch) : places.back().string()) +
+          " or $CATBUILD_LINUX_RUNTIME/linux-" + arch + " (see CatBuild-Linux's README)";
+  return {};
+}
+
+// What leaves debug information out of the engine's binaries: this system's strip for its own
+// architecture, else llvm-strip (any architecture), else a cross binutils' strip.
+fs::path FindStrip(const CatBuild::Request &request, const std::string &arch) {
+  std::vector<std::string> names;
+  if (IsNative(request, arch))
+    names.push_back("strip");
+  names.push_back("llvm-strip");
+  names.push_back(arch + "-linux-gnu-strip");
+  for (const std::string &name : names)
+    if (fs::path found = FindProgram(name); !found.empty())
+      return found;
+  return {};
+}
+
+std::string LauncherScript(const std::string &title, const std::string &name) {
+  return "#!/bin/sh\n"
+         "# " + title + " (built with CatEngine)\n"
+         "cd \"$(dirname \"$(readlink -f \"$0\")\")\" || exit 1\n"
+         "export LD_LIBRARY_PATH=\"$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\n"
+         "exec ./bin/" + name + " \"$@\"\n";
+}
+
+std::string Readme(const std::string &title, const std::string &name, bool builtOnWindows) {
+  std::string text = title + "\n\n"
+                     "Run it with ./" + name + " (or open it from a file manager).\n\n";
+  if (builtOnWindows)
+    text += "It was built on Windows, which keeps no Linux permissions: if it won't start, run\n"
+            "  chmod +x " + name + " bin/" + name + "\n"
+            "in this folder first.\n\n";
+  text += "It needs these system libraries (most Linux desktops have them; package names vary):\n"
+          "  GLFW 3, Vulkan (loader and a driver) or OpenGL, shaderc, glslang/SPIRV-Tools,\n"
+          "  yaml-cpp, libffi, libdwarf, libelf, zlib, GTK 3.\n"
+          "  Arch:   pacman -S glfw vulkan-icd-loader shaderc yaml-cpp libffi libdwarf libelf gtk3\n"
+          "  Debian: apt install libglfw3 libvulkan1 libshaderc1 libyaml-cpp0.8 libffi8 libdwarf1 libelf1 libgtk-3-0\n";
+  return text;
+}
+
+} // namespace
+
+class LinuxPlatform : public CatBuild::Platform {
+public:
+  CatBuild::Result Build(const CatBuild::Request &request) override {
+    CatBuild::Result result;
+    auto fail = [&](const std::string &why) {
+      result.Succeeded = false;
+      result.Error = why;
+      return result;
+    };
+    auto step = [&](const std::string &what) {
+      if (request.Step)
+        request.Step(what);
+    };
+    const std::string arch = request.Architecture.empty() ? kArchitectures.front() : request.Architecture;
+    if (std::find(kArchitectures.begin(), kArchitectures.end(), arch) == kArchitectures.end())
+      return fail("Linux builds are x86_64 or aarch64, not " + arch);
+    const bool native = IsNative(request, arch);
+
+    // ---- What goes in: everything must be there before anything is written ----
+    std::string error;
+    const Binaries binaries = FindBinaries(request, arch, error);
+    if (binaries.Runtime.empty())
+      return fail(error);
+    const bool hasScripts = !request.ScriptsLibrary.empty();
+    if (hasScripts && !native)
+      // The scripts are built by the editor's compiler, for the editor's computer.
+      return fail("the scripts can only be built for Linux " + arch + " on Linux " + arch +
+                  " for now (this computer is " + request.HostOS + " " + request.HostArchitecture + ")");
+
+    // ---- Shaders: compiled now, into the executable ----
+    step("Compiling shaders");
+    CatEngine::ShaderPack::Pack pack;
+    const ShaderReport shaders = CompileShaders(request, pack);
+    if (!shaders.Error.empty())
+      return fail(shaders.Error);
+    result.Notes.push_back(std::to_string(shaders.Compiled) + " shader stages compiled into the game (" +
+                           std::to_string(request.Shaders.size()) + " shaders, " +
+                           std::to_string(pack.Files.size()) + " shader files)");
+    for (const std::string &skipped : shaders.Skipped)
+      result.Notes.push_back("Shader left out (it doesn't compile): " + skipped);
+
+    // ---- The folder: a fresh one (only ever replacing a previous build) ----
+    std::error_code ec;
+    const fs::path folder = request.OutputDirectory / request.Name;
+    if (fs::exists(folder, ec)) {
+      if (!fs::exists(folder / "CatGame.yaml", ec) && !fs::is_empty(folder, ec))
+        return fail(folder.string() + " already exists and isn't a game build: pick another folder");
+      fs::remove_all(folder, ec);
+      if (ec)
+        return fail("couldn't replace the previous build: " + ec.message());
+    }
+
+    const fs::path executable = folder / "bin" / request.Name;
+    try {
+      size_t files = 0;
+      // The player and its libraries.
+      step("Copying the player");
+      fs::create_directories(folder / "bin");
+      fs::create_directories(folder / "lib");
+      fs::copy_file(binaries.Runtime, executable);
+      fs::copy_file(binaries.EngineLibrary, folder / "lib" / binaries.EngineLibrary.filename());
+      fs::copy_file(binaries.ScriptCoreLibrary, folder / "lib/libCatScriptCore.so");
+      files += 3;
+      // The physics engines (their manifests and libraries; not the test program).
+      if (fs::exists(binaries.PhysicsDirectory, ec))
+        CopyTree(binaries.PhysicsDirectory, folder / "bin/Physics",
+                 [](const fs::path &rel, bool dir) {
+                   const std::string ext = rel.extension().string();
+                   return dir || (ext != ".physics" && ext != ".so");
+                 },
+                 files);
+
+      // The engine's resources: not the editor's tools, nor the shader sources (in the executable).
+      step("Copying the engine's resources");
+      CopyTree(request.EngineRoot / "Resources", folder / "Resources",
+               [](const fs::path &rel, bool) {
+                 const fs::path first = *rel.begin();
+                 return first == "Tools" || first == "Shader" || rel.filename().string().ends_with("~");
+               },
+               files);
+      // The script core's headers: only their type names are read (so they aren't taken for
+      // scripts).
+      CopyTree(request.ScriptCoreHeaders, folder / "ScriptCore",
+               [](const fs::path &rel, bool dir) { return !dir && rel.extension() != ".h" && rel.extension() != ".hpp"; },
+               files);
+
+      // The game: its project file and assets, without the scripts' sources (they're built),
+      // caches or editor state. Other sources stay: a package's native code (.cc / .c) is
+      // built where the game runs.
+      step("Copying the game's assets");
+      fs::create_directories(folder / "Game");
+      fs::copy_file(request.ProjectFile, folder / "Game" / request.ProjectFile.filename());
+      const fs::path assetsRelative = fs::relative(request.AssetDirectory, request.ProjectDirectory);
+      CopyTree(request.AssetDirectory, folder / "Game" / assetsRelative,
+               [](const fs::path &rel, bool dir) {
+                 for (const auto &part : rel)
+                   if (part.string().starts_with(".")) // .capy .cache .clangd .editor .build
+                     return true;
+                 if (dir)
+                   return false;
+                 const std::string ext = rel.extension().string();
+                 const std::string file = rel.filename().string();
+                 return ext == ".cpp" || ext == ".h" || ext == ".hpp" || ext == ".tmp" || file == "compile_commands.json" ||
+                        file.ends_with("~");
+               },
+               files);
+      if (hasScripts) {
+        fs::copy_file(request.ScriptsLibrary, folder / "Game/Scripts.so"); // (not stripped: its classes are read from its debug info)
+        ++files;
+      }
+
+      // Smaller: the engine's and the physics engines' debug information left out. Before the
+      // shaders go into the executable: strip drops what follows its last section.
+      if (request.Release) {
+        step("Stripping debug information");
+        std::vector<fs::path> stripped = {executable, folder / "lib" / binaries.EngineLibrary.filename()};
+        if (fs::exists(folder / "bin/Physics", ec))
+          for (const auto &entry : fs::directory_iterator(folder / "bin/Physics"))
+            if (entry.path().extension() == ".so")
+              stripped.push_back(entry.path());
+        const fs::path strip = FindStrip(request, arch);
+        size_t done = 0;
+        for (const fs::path &binary : stripped)
+          done += !strip.empty() && Run(strip, {"--strip-debug", binary.string()}) ? 1 : 0;
+        result.Notes.push_back(done == stripped.size()
+                                   ? "Debug information stripped (" + strip.filename().string() + ")"
+                                   : "Couldn't strip debug information (no strip or llvm-strip for " + arch + "): the build is larger");
+      }
+
+      // The shaders, into the executable.
+      step("Building the shaders into the executable");
+      if (!CatEngine::ShaderPack::AppendTo(executable, pack))
+        return fail("couldn't write the shaders into " + executable.string());
+
+      // How it's found and started.
+      step("Writing the launcher");
+      std::string manifest;
+      manifest += "# Written by CatEngine's Build (Linux " + arch + "): what the player plays, and where everything is.\n";
+      manifest += "Name: \"" + request.Title + "\"\n";
+      manifest += "Project: Game/" + request.ProjectFile.filename().string() + "\n";
+      if (hasScripts)
+        manifest += "Scripts: Game/Scripts.so\n";
+      manifest += "ScriptCore: lib/libCatScriptCore.so\n";
+      manifest += "ScriptCoreHeaders: ScriptCore\n";
+      WriteText(folder / "CatGame.yaml", manifest);
+      WriteText(folder / request.Name, LauncherScript(request.Title, request.Name));
+      WriteText(folder / "README.txt", Readme(request.Title, request.Name, request.HostOS == "Windows"));
+      MakeExecutable(executable);
+      MakeExecutable(folder / request.Name);
+      if (request.HostOS == "Windows")
+        result.Notes.push_back("Built on Windows: on Linux, chmod +x " + request.Name + " bin/" + request.Name +
+                               " (or copy it there in an archive that keeps permissions)");
+      result.Notes.push_back(std::to_string(files) + " files copied");
+    } catch (const std::exception &e) {
+      return fail(std::string("couldn't write the build: ") + e.what());
+    }
+
+    result.Succeeded = true;
+    result.Folder = folder;
+    if (native)
+      result.Launcher = folder / request.Name; // (it runs here)
+    return result;
+  }
+};
+
+} // namespace CatBuildLinux
+
+CATBUILD_DECLARE_PLATFORM(CatBuildLinux::LinuxPlatform)
