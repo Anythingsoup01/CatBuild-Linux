@@ -44,6 +44,25 @@ bool IsNative(const CatBuild::Request &request, const std::string &arch) {
   return request.HostOS == "Linux" && request.HostArchitecture == arch;
 }
 
+// The runtime folders a build for another computer looks in (Runtime/linux-<arch>).
+std::vector<fs::path> RuntimeFolders(const std::string &arch) {
+  std::vector<fs::path> places;
+  if (const char *env = std::getenv("CATBUILD_LINUX_RUNTIME"); env && *env)
+    places.push_back(fs::path(env) / ("linux-" + arch));
+  if (const fs::path self = OwnLibrary(); !self.empty())
+    places.push_back(self.parent_path() / "Runtime" / ("linux-" + arch));
+  return places;
+}
+
+Binaries RuntimeFolderBinaries(const fs::path &dir) {
+  return {dir / "bin/CatRuntime", dir / "lib/libCatEngine.so", dir / "lib/libCatScriptCore.so", dir / "bin/Physics"};
+}
+
+bool Complete(const Binaries &b) {
+  std::error_code ec;
+  return fs::exists(b.Runtime, ec) && fs::exists(b.EngineLibrary, ec) && fs::exists(b.ScriptCoreLibrary, ec);
+}
+
 // The editor's own (a native build), or a runtime folder's. Empty Runtime, and `error`, if
 // there are none.
 Binaries FindBinaries(const CatBuild::Request &request, const std::string &arch, std::string &error) {
@@ -60,16 +79,10 @@ Binaries FindBinaries(const CatBuild::Request &request, const std::string &arch,
       b.Runtime.clear();
     return b;
   }
-  std::vector<fs::path> places;
-  if (const char *env = std::getenv("CATBUILD_LINUX_RUNTIME"); env && *env)
-    places.push_back(fs::path(env) / ("linux-" + arch));
-  if (const fs::path self = OwnLibrary(); !self.empty())
-    places.push_back(self.parent_path() / "Runtime" / ("linux-" + arch));
-  for (const fs::path &dir : places) {
-    Binaries b{dir / "bin/CatRuntime", dir / "lib/libCatEngine.so", dir / "lib/libCatScriptCore.so", dir / "bin/Physics"};
-    if (fs::exists(b.Runtime, ec) && fs::exists(b.EngineLibrary, ec) && fs::exists(b.ScriptCoreLibrary, ec))
+  const std::vector<fs::path> places = RuntimeFolders(arch);
+  for (const fs::path &dir : places)
+    if (Binaries b = RuntimeFolderBinaries(dir); Complete(b))
       return b;
-  }
   error = "no Linux " + arch + " runtime to build with: this computer is " + request.HostOS + " " +
           request.HostArchitecture + ". Put the engine's Linux " + arch + " binaries (bin/CatRuntime, lib/libCatEngine.so, " +
           "lib/libCatScriptCore.so, bin/Physics) in " +
@@ -119,6 +132,31 @@ std::string Readme(const std::string &title, const std::string &name, bool built
 
 class LinuxPlatform : public CatBuild::Platform {
 public:
+  std::vector<CatBuild::Target> GetTargets(const CatBuild::Host &host) override {
+    std::vector<CatBuild::Target> targets;
+    for (const std::string &arch : kArchitectures) {
+      CatBuild::Target t;
+      t.Architecture = arch;
+      t.DisplayName = "Linux " + arch;
+      std::error_code ec;
+      if (host.OS == "Linux" && host.Architecture == arch) {
+        t.DisplayName += " (this computer)";
+        t.Available = fs::exists(host.EngineBuild / "CatRuntime/CatRuntime", ec);
+        t.Unavailable = "the player isn't built (cmake --build build --target CatRuntime)";
+      } else {
+        t.Available = false;
+        for (const fs::path &dir : RuntimeFolders(arch))
+          t.Available |= Complete(RuntimeFolderBinaries(dir));
+        t.Unavailable = "no Linux " + arch + " runtime: put the engine's Linux " + arch +
+                        " binaries in CatBuild-Linux's Runtime/linux-" + arch + " (see its README)";
+      }
+      if (t.Available)
+        t.Unavailable.clear();
+      targets.push_back(std::move(t));
+    }
+    return targets;
+  }
+
   CatBuild::Result Build(const CatBuild::Request &request) override {
     CatBuild::Result result;
     auto fail = [&](const std::string &why) {

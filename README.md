@@ -77,10 +77,12 @@ Debug information is stripped with `strip` (for this computer's architecture), `
 
 ## Building it
 
-Inside a CatEngine checkout (`CatEngine/CatBuild-Linux`), the engine's CMake adds it. It's
-built into `build/BuildPlatforms/` with its manifest, `Linux.catbuild`.
+CatHub installs it with an engine: tick it when installing a version, or add it on the
+version's page. It's built against that engine into `<engine>/build/BuildPlatforms/Linux/bin`,
+with its manifest `Linux.catbuild`, and shows in the editor's Build panel while it's flagged
+Visible there.
 
-On its own:
+By hand (working on it):
 
 ```sh
 cmake -B build -DCATENGINE_SOURCE_DIR=<CatEngine>/CatEngine/src

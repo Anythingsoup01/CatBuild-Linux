@@ -1,7 +1,8 @@
 # CatBuild-Linux: CatEngine's Linux build platform, a shared library the editor loads to build
 # games for Linux. Builds on Linux and Windows hosts.
 #
-# Inside CatEngine (CatEngine/CatBuild-Linux), the engine's CMake adds it. On its own:
+# CatHub installs it with an engine (into <engine>/build/BuildPlatforms/<Name>), compiling it
+# against that engine. By hand:
 #   cmake -B build -DCATENGINE_SOURCE_DIR=<CatEngine>/CatEngine/src && cmake --build build
 # and point the editor at it: CE_BUILD_PLATFORMS_PATH=<here>/build/BuildPlatforms.
 cmake_minimum_required(VERSION 3.20)
@@ -12,9 +13,6 @@ if(NOT DEFINED CATBUILD_OUTPUT_DIR)
 endif()
 # The engine's headers: only CatEngine/Build/BuildPlatformAPI.h and ShaderPack.h (standard
 # library only) are used.
-if(NOT DEFINED CATENGINE_SOURCE_DIR)
-  set(CATENGINE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../CatEngine/src")
-endif()
 if(NOT EXISTS "${CATENGINE_SOURCE_DIR}/CatEngine/Build/BuildPlatformAPI.h")
   message(FATAL_ERROR "CatBuild-Linux: set CATENGINE_SOURCE_DIR to CatEngine's CatEngine/src")
 endif()
@@ -62,7 +60,6 @@ endif()
 file(GENERATE OUTPUT "${CATBUILD_OUTPUT_DIR}/Linux.catbuild" CONTENT
 "Name=Linux
 DisplayName=Linux
-Architectures=x86_64,aarch64
 Description=A folder that runs on Linux: the player, the engine, the game's assets and scripts, its shaders compiled into the executable
 Library=$<TARGET_FILE_NAME:CatBuildLinux>
 ")
