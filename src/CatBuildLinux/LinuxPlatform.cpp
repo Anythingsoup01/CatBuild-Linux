@@ -138,6 +138,10 @@ public:
       CatBuild::Target t;
       t.Architecture = arch;
       t.DisplayName = "Linux " + arch;
+      // Either renderer; scripts are compiled by the editor, so only for the computer it runs on.
+      t.Renderers = {"Vulkan", "OpenGL"};
+      t.Scripts = host.OS == "Linux" && host.Architecture == arch;
+      t.Requirements = {"Linux " + arch + " with glibc", "A Vulkan 1.3 or OpenGL 4.5 GPU (the project's renderer)"};
       std::error_code ec;
       if (host.OS == "Linux" && host.Architecture == arch) {
         t.DisplayName += " (this computer)";
