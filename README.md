@@ -27,6 +27,23 @@ its own (`CatBuild-<Platform>`). The interface they share is in the engine:
 
 Architectures: `x86_64` and `aarch64`.
 
+### Dedicated servers
+
+Each architecture has a second target, the **dedicated server** (device `Server`): the same game
+with no window, for a machine or host you run (no GPU, display, Steam account or relay). It goes
+into `<Output>/<Name>-Server/`, beside the game's own build, without shaders (nothing is drawn):
+
+```
+<Output>/<Name>-Server/
+  <Name>             the launcher: ./<Name> starts the server (CatRuntime --server-config server.yaml)
+  server.yaml        Port, MaxClients, TickRate, Scene, Headless (kept when it's built again)
+  README.txt         running it, as a systemd service too, and the packages it needs
+  ...                the rest as above
+```
+
+From the command line: `CatEditor Game.catproj --build Linux --device Server [--arch x86_64] [--out DIR]`.
+Players connect to its address (`Network::Connect("host:port")`, or the game's `--connect host:port`).
+
 ## Shaders in the executable
 
 The editor gathers the exact GLSL of every shader the game compiles: the engine's 2D shaders,

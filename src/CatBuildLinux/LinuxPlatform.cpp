@@ -14,6 +14,14 @@
 //                        editor state; packages' native sources, .cc / .c, stay)
 //     Game/Scripts.so    the scripts, built
 //
+// A dedicated server (the "Server" device) is the same game with no window: the player runs
+// headless from server.yaml (its port, players, tick rate and scene), on a machine with no GPU or
+// display. It goes into <Output>/<Name>-Server/, beside the game's own build:
+//
+//   <Name>             the launcher: ./<Name> starts the server (CatRuntime --server-config server.yaml)
+//   server.yaml        its settings (kept when the server is built again)
+//   (no shaders: nothing is drawn)
+//
 // For the computer it's built on (Linux, the same architecture) it takes the editor's own player,
 // engine and scripts. For another (from Windows, or for aarch64 on x86_64) it takes the engine's
 // Linux binaries from a runtime folder: Runtime/linux-<arch>/ beside this library, or
@@ -34,6 +42,7 @@ namespace CatBuildLinux {
 namespace {
 
 const std::vector<std::string> kArchitectures = {"x86_64", "aarch64"};
+const std::string kServerDevice = "Server";
 
 // The engine's Linux binaries a game is made from.
 struct Binaries {
@@ -113,6 +122,55 @@ std::string LauncherScript(const std::string &title, const std::string &name) {
          "exec ./bin/" + name + " \"$@\"\n";
 }
 
+std::string ServerLauncherScript(const std::string &title, const std::string &name) {
+  return "#!/bin/sh\n"
+         "# " + title + ": the dedicated server (built with CatEngine). Settings: server.yaml.\n"
+         "cd \"$(dirname \"$(readlink -f \"$0\")\")\" || exit 1\n"
+         "export LD_LIBRARY_PATH=\"$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\n"
+         "exec ./bin/" + name + " --server-config server.yaml \"$@\"\n";
+}
+
+// A new server's settings (CatEngine's Network::ServerConfig).
+std::string DefaultServerConfig(const std::string &name) {
+  return "# A CatEngine dedicated server: ./" + name + " reads this.\n"
+         "# Port: the UDP port clients connect to (forward it on your router to play over the internet).\n"
+         "# MaxClients: players at once. TickRate: updates a second (1-120).\n"
+         "# Scene: the scene it plays (its name; empty: the start scene). Headless: no window.\n"
+         "Port: 27015\n"
+         "MaxClients: 64\n"
+         "TickRate: 30\n"
+         "Scene: \"\"\n"
+         "Headless: true\n";
+}
+
+std::string ServerReadme(const std::string &title, const std::string &name) {
+  return title + ": dedicated server\n\n"
+         "Start it with ./" + name + " on any Linux machine or host you run: no GPU, display,\n"
+         "Steam account or relay is needed. Players connect to its address (the game's\n"
+         "Network::Connect, or ./" + name + " --connect <address>:<port> on the game's own build).\n\n"
+         "Its settings are in server.yaml (port, players, tick rate, scene); the command line can\n"
+         "change one for a run: --port N, --max-clients N, --tick-rate N; --net-stats logs ping,\n"
+         "bandwidth and packet loss every few seconds. Ctrl+C (or SIGTERM) stops it.\n\n"
+         "To keep it running as a service (systemd), /etc/systemd/system/" + name + ".service:\n"
+         "  [Unit]\n"
+         "  Description=" + title + " server\n"
+         "  After=network-online.target\n"
+         "  [Service]\n"
+         "  ExecStart=/path/to/this/folder/" + name + "\n"
+         "  Restart=on-failure\n"
+         "  User=<a user of yours>\n"
+         "  [Install]\n"
+         "  WantedBy=multi-user.target\n"
+         "then: systemctl enable --now " + name + "\n\n"
+         "Over the internet: forward the UDP port (server.yaml's Port) to this machine.\n\n"
+         "It needs these system libraries (the player links them even with nothing to draw):\n"
+         "  GLFW 3, Vulkan loader, OpenGL, shaderc, glslang/SPIRV-Tools, yaml-cpp, libffi, libdwarf,\n"
+         "  libelf, zlib, GTK 3, protobuf, OpenSSL.\n"
+         "  Arch:   pacman -S glfw vulkan-icd-loader shaderc yaml-cpp libffi libdwarf libelf gtk3 protobuf openssl\n"
+         "  Debian: apt install libglfw3 libvulkan1 libshaderc1 libyaml-cpp0.8 libffi8 libdwarf1 libelf1 libgtk-3-0\n"
+         "          libprotobuf32 libssl3\n";
+}
+
 std::string Readme(const std::string &title, const std::string &name, bool builtOnWindows) {
   std::string text = title + "\n\n"
                      "Run it with ./" + name + " (or open it from a file manager).\n\n";
@@ -122,9 +180,10 @@ std::string Readme(const std::string &title, const std::string &name, bool built
             "in this folder first.\n\n";
   text += "It needs these system libraries (most Linux desktops have them; package names vary):\n"
           "  GLFW 3, Vulkan (loader and a driver) or OpenGL, shaderc, glslang/SPIRV-Tools,\n"
-          "  yaml-cpp, libffi, libdwarf, libelf, zlib, GTK 3.\n"
-          "  Arch:   pacman -S glfw vulkan-icd-loader shaderc yaml-cpp libffi libdwarf libelf gtk3\n"
-          "  Debian: apt install libglfw3 libvulkan1 libshaderc1 libyaml-cpp0.8 libffi8 libdwarf1 libelf1 libgtk-3-0\n";
+          "  yaml-cpp, libffi, libdwarf, libelf, zlib, GTK 3, protobuf, OpenSSL.\n"
+          "  Arch:   pacman -S glfw vulkan-icd-loader shaderc yaml-cpp libffi libdwarf libelf gtk3 protobuf openssl\n"
+          "  Debian: apt install libglfw3 libvulkan1 libshaderc1 libyaml-cpp0.8 libffi8 libdwarf1 libelf1 libgtk-3-0\n"
+          "          libprotobuf32 libssl3\n";
   return text;
 }
 
@@ -156,7 +215,14 @@ public:
       }
       if (t.Available)
         t.Unavailable.clear();
+      // The same, as a dedicated server: headless, so any renderer (none is used).
+      CatBuild::Target server = t;
+      server.Device = kServerDevice;
+      server.DisplayName = "Linux " + arch + " dedicated server" + (host.OS == "Linux" && host.Architecture == arch ? " (this computer)" : "");
+      server.Renderers = {};
+      server.Requirements = {"Linux " + arch + " with glibc", "No GPU or display (headless)"};
       targets.push_back(std::move(t));
+      targets.push_back(std::move(server));
     }
     return targets;
   }
@@ -176,6 +242,9 @@ public:
     if (std::find(kArchitectures.begin(), kArchitectures.end(), arch) == kArchitectures.end())
       return fail("Linux builds are x86_64 or aarch64, not " + arch);
     const bool native = IsNative(request, arch);
+    const bool server = request.Device == kServerDevice;
+    if (!request.Device.empty() && !server)
+      return fail("Linux builds are for any device or a dedicated server (\"" + kServerDevice + "\"), not " + request.Device);
 
     // ---- What goes in: everything must be there before anything is written ----
     std::string error;
@@ -188,21 +257,27 @@ public:
       return fail("the scripts can only be built for Linux " + arch + " on Linux " + arch +
                   " for now (this computer is " + request.HostOS + " " + request.HostArchitecture + ")");
 
-    // ---- Shaders: compiled now, into the executable ----
-    step("Compiling shaders");
+    // ---- Shaders: compiled now, into the executable (a server draws nothing: none) ----
     CatEngine::ShaderPack::Pack pack;
-    const ShaderReport shaders = CompileShaders(request, pack);
-    if (!shaders.Error.empty())
-      return fail(shaders.Error);
-    result.Notes.push_back(std::to_string(shaders.Compiled) + " shader stages compiled into the game (" +
-                           std::to_string(request.Shaders.size()) + " shaders, " +
-                           std::to_string(pack.Files.size()) + " shader files)");
-    for (const std::string &skipped : shaders.Skipped)
-      result.Notes.push_back("Shader left out (it doesn't compile): " + skipped);
+    if (!server) {
+      step("Compiling shaders");
+      const ShaderReport shaders = CompileShaders(request, pack);
+      if (!shaders.Error.empty())
+        return fail(shaders.Error);
+      result.Notes.push_back(std::to_string(shaders.Compiled) + " shader stages compiled into the game (" +
+                             std::to_string(request.Shaders.size()) + " shaders, " +
+                             std::to_string(pack.Files.size()) + " shader files)");
+      for (const std::string &skipped : shaders.Skipped)
+        result.Notes.push_back("Shader left out (it doesn't compile): " + skipped);
+    }
 
     // ---- The folder: a fresh one (only ever replacing a previous build) ----
     std::error_code ec;
-    const fs::path folder = request.OutputDirectory / request.Name;
+    const fs::path folder = request.OutputDirectory / (server ? request.Name + "-Server" : request.Name);
+    // (A server's settings, as its owner edited them, outlive the build they came with.)
+    std::string keptServerConfig;
+    if (server && fs::exists(folder / "server.yaml", ec))
+      keptServerConfig = ReadText(folder / "server.yaml");
     if (fs::exists(folder, ec)) {
       if (!fs::exists(folder / "CatGame.yaml", ec) && !fs::is_empty(folder, ec))
         return fail(folder.string() + " already exists and isn't a game build: pick another folder");
@@ -289,14 +364,17 @@ public:
       }
 
       // The shaders, into the executable.
-      step("Building the shaders into the executable");
-      if (!CatEngine::ShaderPack::AppendTo(executable, pack))
-        return fail("couldn't write the shaders into " + executable.string());
+      if (!server) {
+        step("Building the shaders into the executable");
+        if (!CatEngine::ShaderPack::AppendTo(executable, pack))
+          return fail("couldn't write the shaders into " + executable.string());
+      }
 
       // How it's found and started.
       step("Writing the launcher");
       std::string manifest;
-      manifest += "# Written by CatEngine's Build (Linux " + arch + "): what the player plays, and where everything is.\n";
+      manifest += "# Written by CatEngine's Build (Linux " + arch + (server ? ", dedicated server" : "") +
+                  "): what the player plays, and where everything is.\n";
       manifest += "Name: \"" + request.Title + "\"\n";
       manifest += "Project: Game/" + request.ProjectFile.filename().string() + "\n";
       if (hasScripts)
@@ -304,8 +382,16 @@ public:
       manifest += "ScriptCore: lib/libCatScriptCore.so\n";
       manifest += "ScriptCoreHeaders: ScriptCore\n";
       WriteText(folder / "CatGame.yaml", manifest);
-      WriteText(folder / request.Name, LauncherScript(request.Title, request.Name));
-      WriteText(folder / "README.txt", Readme(request.Title, request.Name, request.HostOS == "Windows"));
+      if (server) {
+        WriteText(folder / request.Name, ServerLauncherScript(request.Title, request.Name));
+        WriteText(folder / "server.yaml", keptServerConfig.empty() ? DefaultServerConfig(request.Name) : keptServerConfig);
+        WriteText(folder / "README.txt", ServerReadme(request.Title, request.Name));
+        result.Notes.push_back(keptServerConfig.empty() ? "A dedicated server: its settings are in server.yaml"
+                                                        : "A dedicated server: server.yaml kept from the previous build");
+      } else {
+        WriteText(folder / request.Name, LauncherScript(request.Title, request.Name));
+        WriteText(folder / "README.txt", Readme(request.Title, request.Name, request.HostOS == "Windows"));
+      }
       MakeExecutable(executable);
       MakeExecutable(folder / request.Name);
       if (request.HostOS == "Windows")
